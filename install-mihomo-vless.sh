@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# Alpine 最小镜像请先执行：apk add --no-cache bash curl
+if [ -z "${BASH_VERSION:-}" ]; then
+    printf '%s\n' '请使用 bash 运行；Alpine 请先执行 apk add --no-cache bash curl。' >&2
+    exit 1
+fi
 set -Eeuo pipefail
 
 # ============================================================
@@ -32,8 +37,13 @@ set -Eeuo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
 
-APP_NAME="mihomo"
-SCRIPT_VERSION="1.3.0"
+SCRIPT_VERSION="1.4.0"
+SNELL_VERSION="5.0.1"
+SNELL_BACKEND="standalone"
+OS_ID=""
+OS_NAME=""
+INIT_SYSTEM=""
+LOG_DIR="/var/log/mihomo"
 
 BIN="/usr/local/bin/mihomo"
 CONF_DIR="/etc/mihomo"
@@ -104,16 +114,55 @@ trap cleanup EXIT
 # 基础函数
 # ============================================================
 
+C_RESET="" C_BOLD="" C_GREEN="" C_YELLOW="" C_RED="" C_CYAN=""
+
+init_ui() {
+    if [[ -t 1 && "${TERM:-dumb}" != "dumb" && -z "${NO_COLOR+x}" ]]; then
+        C_RESET=$'\033[0m' C_BOLD=$'\033[1m'
+        C_GREEN=$'\033[32m' C_YELLOW=$'\033[33m'
+        C_RED=$'\033[31m' C_CYAN=$'\033[36m'
+    fi
+}
+
 log() {
-    echo "[+] $*"
+    printf '  %s[+]%s %s\n' "${C_GREEN}" "${C_RESET}" "$*"
 }
 
 warn() {
-    echo "[!] $*" >&2
+    printf '  %s[!]%s %s\n' "${C_YELLOW}" "${C_RESET}" "$*" >&2
 }
 
 error() {
-    echo "[ERROR] $*" >&2
+    printf '  %s[x]%s %s\n' "${C_RED}" "${C_RESET}" "$*" >&2
+}
+
+title() {
+    printf '\n%s%s%s\n' "${C_BOLD}" "$*" "${C_RESET}"
+    printf '%s\n' '----------------------------------------------------'
+}
+
+section() {
+    printf '\n%s%s%s\n' "${C_CYAN}" "$*" "${C_RESET}"
+}
+
+step() {
+    section "[$1/6] $2"
+}
+
+# 正常执行时收起包管理器、服务管理器的冗长输出；失败时保留原因。
+run_quiet() {
+    local label="$1"
+    shift
+    local output
+    output="$(mktemp "${TMP_DIR}/command.XXXXXX")"
+    if "$@" >"${output}" 2>&1; then
+        rm -f "${output}"
+    else
+        error "${label}失败："
+        tail -n 20 "${output}" >&2
+        rm -f "${output}"
+        return 1
+    fi
 }
 
 die() {
@@ -157,6 +206,7 @@ interactive_available() {
 }
 
 pause() {
+    # shellcheck disable=SC2034 # ask 通过变量名间接写入。
     local discard=""
 
     echo
@@ -176,31 +226,113 @@ confirm() {
 # 安装状态 / 服务状态
 # ============================================================
 
+service_exists() {
+    local unit="$1"
+    if [[ "${INIT_SYSTEM}" == "openrc" ]]; then
+        [[ -f "/etc/init.d/${unit}" ]]
+    else
+        [[ -f "/etc/systemd/system/${unit}.service" ]] ||
+            systemctl cat "${unit}.service" >/dev/null 2>&1
+    fi
+}
+
 is_installed() {
-    # 不要用 `systemctl list-unit-files | grep -q`：
-    # grep -q 命中后立即退出，上游 systemctl 还在输出剩余 unit，
-    # 会被 SIGPIPE 杀掉（退出码 141）。脚本开了 set -o pipefail，
-    # 整条管道因此被判为失败，导致装好了也报"尚未安装"。
-    # 这里改成既不经过管道、也不依赖 systemctl 输出格式的判断。
-    [[ -f "${SERVICE_FILE}" ]] ||
-        systemctl cat mihomo.service >/dev/null 2>&1
+    [[ -f "${SERVICE_FILE}" ]] || service_exists mihomo
+}
+
+service_is_active() {
+    if [[ "${INIT_SYSTEM}" == "openrc" ]]; then
+        rc-service "$1" status >/dev/null 2>&1
+    else
+        systemctl is-active --quiet "$1" >/dev/null 2>&1
+    fi
+}
+
+service_action() {
+    local action="$1" unit="$2"
+    if [[ "${INIT_SYSTEM}" == "openrc" ]]; then
+        run_quiet "${unit} ${action}" rc-service "${unit}" "${action}"
+    else
+        run_quiet "${unit} ${action}" systemctl "${action}" "${unit}"
+    fi
+}
+
+service_enable() {
+    if [[ "${INIT_SYSTEM}" == "openrc" ]]; then
+        run_quiet "设置 $1 自启动" rc-update add "$1" default
+    else
+        run_quiet "设置 $1 自启动" systemctl enable "$1"
+    fi
+}
+
+service_disable() {
+    service_exists "$1" || return 0
+    if [[ "${INIT_SYSTEM}" == "openrc" ]]; then
+        service_action stop "$1" || true
+        rc-update del "$1" default >/dev/null 2>&1 || true
+    else
+        systemctl disable --now "$1" >/dev/null 2>&1 || true
+    fi
+}
+
+service_logs() {
+    local unit="$1" lines="${2:-30}"
+    if [[ "${INIT_SYSTEM}" == "openrc" ]]; then
+        if [[ -f "${LOG_DIR}/${unit}.log" ]]; then
+            tail -n "${lines}" "${LOG_DIR}/${unit}.log"
+        else
+            printf '  暂无 %s 日志（%s/%s.log）\n' "${unit}" "${LOG_DIR}" "${unit}"
+        fi
+    else
+        journalctl -u "$unit" --no-pager -n "${lines}" || true
+    fi
 }
 
 # 输出：运行中 / 已停止 / 未安装
 unit_state() {
-    local unit="$1"
-
-    if ! systemctl cat "${unit}.service" >/dev/null 2>&1 &&
-        [[ ! -f "/etc/systemd/system/${unit}.service" ]]; then
-        echo "未安装"
+    if [[ "$1" == "snell" && "${SNELL_BACKEND}" == "mihomo" ]]; then
+        printf '%s（mihomo 内置）\n' "$(unit_state mihomo)"
         return
     fi
-
-    if systemctl is-active --quiet "${unit}" 2>/dev/null; then
+    if ! service_exists "$1"; then
+        echo "未安装"
+    elif service_is_active "$1"; then
         echo "运行中"
     else
         echo "已停止"
     fi
+}
+
+start_managed_service() {
+    local unit="$1"
+    if ! service_action restart "${unit}"; then
+        service_logs "${unit}"
+        die "${unit} 启动失败。"
+    fi
+    sleep 2
+    if ! service_is_active "${unit}"; then
+        service_logs "${unit}"
+        die "${unit} 未保持运行，请检查以上日志。"
+    fi
+    log "${unit} 正常运行。"
+}
+
+verify_listeners() {
+    for _ in {1..5}; do
+        if ! port_is_available "${PORT}" tcp &&
+            ! port_is_available "${TUIC_PORT}" udp &&
+            ! port_is_available "${SNELL_PORT}" tcp; then
+            log "VLESS / TUIC / Snell 监听正常。"
+            return 0
+        fi
+        sleep 1
+    done
+    check_listen tcp "${PORT}" "VLESS"
+    check_listen udp "${TUIC_PORT}" "TUIC"
+    check_listen tcp "${SNELL_PORT}" "Snell"
+    service_logs mihomo
+    [[ "${SNELL_BACKEND}" != "standalone" ]] || service_logs snell
+    die "部分协议端口未监听，请检查配置及以上日志。"
 }
 
 # 检查某端口是否处于监听状态，打印带标记的一行。
@@ -233,30 +365,44 @@ check_listen() {
 # 检查系统
 # ============================================================
 
-check_os() {
+detect_platform() {
+    local os_release="${1:-/etc/os-release}"
+    [[ "$(uname -s)" == "Linux" ]] || die "仅支持 Linux 系统。"
+    [[ -r "${os_release}" ]] || die "无法读取系统信息。"
 
-    [[ -f /etc/os-release ]] ||
-        die "无法检测系统。"
+    local ID="" PRETTY_NAME=""
+    # shellcheck disable=SC1090
+    source "${os_release}"
+    OS_ID="${ID}"
+    OS_NAME="${PRETTY_NAME:-${ID}}"
 
-    # shellcheck disable=SC1091
-    source /etc/os-release
-
-    case "${ID}" in
+    case "${OS_ID}" in
         debian|ubuntu)
+            INIT_SYSTEM="systemd"
+            SNELL_BACKEND="standalone"
+            SERVICE_FILE="/etc/systemd/system/mihomo.service"
+            SNELL_SERVICE_FILE="/etc/systemd/system/snell.service"
+            command_exists systemctl || die "${OS_NAME} 需要 systemd。"
+            ;;
+        alpine)
+            INIT_SYSTEM="openrc"
+            SNELL_BACKEND="mihomo"
+            SERVICE_FILE="/etc/init.d/mihomo"
+            SNELL_SERVICE_FILE="/etc/init.d/snell"
+            # 不在容器中强行安装或替换 init；由宿主提供正常运行的 OpenRC。
+            command_exists rc-service && command_exists rc-update ||
+                die "Alpine 需要 OpenRC；请在已启用 OpenRC 的系统运行。"
             ;;
         *)
-            die "不支持的系统：${PRETTY_NAME:-${ID}}"
+            die "不支持 ${OS_NAME}；支持 Debian、Ubuntu、Alpine。"
             ;;
     esac
+}
 
-    log "系统：${PRETTY_NAME:-${ID}}"
-
-    if command_exists systemd-detect-virt; then
-        VIRT="$(systemd-detect-virt 2>/dev/null || true)"
-
-        if [[ -n "${VIRT}" && "${VIRT}" != "none" ]]; then
-            log "虚拟化环境：${VIRT}"
-        fi
+check_os() {
+    log "系统：${OS_NAME} · ${INIT_SYSTEM}"
+    if [[ "${INIT_SYSTEM}" == "systemd" && ! -d /run/systemd/system ]]; then
+        die "systemd 尚未运行，请在以 systemd 启动的系统中安装。"
     fi
 }
 
@@ -266,34 +412,21 @@ check_os() {
 
 install_dependencies() {
 
-    log "安装系统依赖..."
+    log "安装 / 检查依赖..."
 
-    apt-get update -y
-
-    # 注意：
-    # Debian 13 中 awk 是虚拟包，不能：
-    #
-    #   apt install awk
-    #
-    # 所以这里只安装真正需要的包。
-    apt-get install -y \
-        ca-certificates \
-        curl \
-        wget \
-        gzip \
-        unzip \
-        openssl \
-        uuid-runtime \
-        iproute2 \
-        procps \
-        nftables \
-        jq \
-        socat
-
-    # awk 应该由 Debian 基础系统提供。
-    if ! command_exists awk; then
-        log "系统没有 awk，安装 mawk..."
-        apt-get install -y mawk
+    if [[ "${OS_ID}" == "alpine" ]]; then
+        run_quiet "安装 Alpine 依赖" apk add --no-cache \
+            bash ca-certificates curl wget gzip unzip openssl \
+            iproute2 procps nftables jq socat ||
+            die "依赖安装失败，请检查 apk 软件源。"
+    else
+        run_quiet "更新软件源" apt-get update -qq || die "软件源更新失败。"
+        run_quiet "安装系统依赖" apt-get install -y -qq \
+            ca-certificates curl wget gzip unzip openssl \
+            iproute2 procps nftables jq socat libstdc++6 || die "依赖安装失败。"
+        if ! command_exists awk; then
+            run_quiet "安装 awk" apt-get install -y -qq mawk || die "awk 安装失败。"
+        fi
     fi
 
     local required_commands=(
@@ -301,7 +434,6 @@ install_dependencies() {
         wget
         gzip
         openssl
-        uuidgen
         ip
         ss
         jq
@@ -326,29 +458,36 @@ install_dependencies() {
 # ============================================================
 
 detect_arch() {
-
     ARCH="$(uname -m)"
+    local user_arch="${ARCH}"
 
-    case "${ARCH}" in
+    # 内核可能为 64 位、用户空间却为 32 位，优先采用发行版包架构。
+    if [[ "${OS_ID}" == "alpine" ]]; then
+        user_arch="$(apk --print-arch)"
+        # Alpine 的 armhf 基线是 ARMv6，与 Debian armhf（ARMv7）不同。
+        [[ "${user_arch}" != "armhf" ]] || die "暂不支持 Alpine armhf（ARMv6）；请使用 ARMv7 或 ARM64。"
+    elif command_exists dpkg; then
+        user_arch="$(dpkg --print-architecture)"
+    fi
 
+    case "${user_arch}" in
         x86_64|amd64)
             TARGET_ARCH="amd64"
+            SNELL_ARCH="amd64"
             ;;
-
         aarch64|arm64)
             TARGET_ARCH="arm64"
+            SNELL_ARCH="aarch64"
             ;;
-
-        armv7l|armv7)
+        armv7l|armv7|armv8l|armhf)
             TARGET_ARCH="armv7"
+            SNELL_ARCH="armv7l"
             ;;
-
         *)
-            die "暂不支持 CPU 架构：${ARCH}"
+            die "不支持架构 ${user_arch}；支持 x86_64、ARM64、ARMv7。"
             ;;
     esac
-
-    log "CPU 架构：${ARCH}"
+    log "架构：${user_arch}（mihomo ${TARGET_ARCH} / Snell ${SNELL_ARCH}）"
 }
 
 # ============================================================
@@ -382,70 +521,28 @@ get_mihomo_release() {
 # 根据 Release Asset 自动选择下载文件
 # ============================================================
 
-download_mihomo() {
-
-    log "查找对应架构的 mihomo 二进制..."
-
-    local assets
-
-    assets="$(
-        echo "${RELEASE_JSON}" |
-        jq -r '.assets[].name'
-    )"
-
-    [[ -n "${assets}" ]] ||
-        die "Release 中没有找到 Assets。"
-
-    local asset=""
-
+select_mihomo_asset() {
+    local variants=() variant candidate
     case "${TARGET_ARCH}" in
-
-        amd64)
-
-            # 优先使用 compatible，兼容范围最大。
-            asset="$(
-                echo "${assets}" |
-                grep -E "^mihomo-linux-amd64-compatible-${MIHOMO_VERSION}\.gz$" |
-                head -n1 || true
-            )"
-
-            # 如果没有 compatible，则尝试普通 amd64。
-            if [[ -z "${asset}" ]]; then
-                asset="$(
-                    echo "${assets}" |
-                    grep -E "^mihomo-linux-amd64(-v[0-9]+)?-${MIHOMO_VERSION}\.gz$" |
-                    head -n1 || true
-                )"
-            fi
-            ;;
-
-        arm64)
-
-            asset="$(
-                echo "${assets}" |
-                grep -E "^mihomo-linux-arm64-v8-${MIHOMO_VERSION}\.gz$" |
-                head -n1 || true
-            )"
-
-            if [[ -z "${asset}" ]]; then
-                asset="$(
-                    echo "${assets}" |
-                    grep -E "^mihomo-linux-arm64-${MIHOMO_VERSION}\.gz$" |
-                    head -n1 || true
-                )"
-            fi
-            ;;
-
-        armv7)
-
-            asset="$(
-                echo "${assets}" |
-                grep -E "^mihomo-linux-armv7-${MIHOMO_VERSION}\.gz$" |
-                head -n1 || true
-            )"
-            ;;
-
+        amd64) variants=(amd64-compatible amd64-v1 amd64) ;;
+        arm64) variants=(arm64-v8 arm64) ;;
+        armv7) variants=(armv7) ;;
+        *) return 1 ;;
     esac
+    for variant in "${variants[@]}"; do
+        candidate="mihomo-linux-${variant}-${MIHOMO_VERSION}.gz"
+        if jq -e --arg name "${candidate}" \
+            'any(.assets[]; .name == $name)' <<<"${RELEASE_JSON}" >/dev/null; then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+download_mihomo() {
+    local asset=""
+    asset="$(select_mihomo_asset)" || true
 
     [[ -n "${asset}" ]] ||
         die "没有找到 ${TARGET_ARCH} 对应的 mihomo Release 文件。"
@@ -464,7 +561,7 @@ download_mihomo() {
     [[ -n "${download_url}" ]] ||
         die "无法获取下载地址。"
 
-    curl -fL \
+    curl -fsSL \
         --retry 3 \
         --connect-timeout 15 \
         --max-time 180 \
@@ -489,7 +586,7 @@ download_mihomo() {
 
     log "mihomo 安装完成。"
 
-    "${BIN}" -v || true
+    "${BIN}" -v >"${TMP_DIR}/mihomo-version" 2>&1 || true
 }
 
 # ============================================================
@@ -502,11 +599,15 @@ create_system_user() {
 
         log "创建 mihomo 系统用户..."
 
-        useradd \
-            --system \
-            --no-create-home \
-            --shell /usr/sbin/nologin \
-            mihomo
+        if [[ "${OS_ID}" == "alpine" ]]; then
+            if ! grep -q '^mihomo:' /etc/group; then
+                addgroup -S mihomo
+            fi
+            adduser -S -D -H -s /sbin/nologin -G mihomo mihomo
+        else
+            useradd --system --user-group --no-create-home \
+                --shell /usr/sbin/nologin mihomo
+        fi
     fi
 
     mkdir -p \
@@ -612,6 +713,7 @@ configure_network() {
 
     log "配置 IPv4 / IPv6 网络参数..."
 
+    mkdir -p /etc/sysctl.d
     cat > /etc/sysctl.d/99-mihomo-network.conf <<'EOF'
 # mihomo network configuration
 
@@ -624,7 +726,7 @@ net.ipv6.conf.all.forwarding=1
 net.ipv6.conf.default.forwarding=1
 EOF
 
-    sysctl --system >/dev/null 2>&1 || true
+    sysctl -p /etc/sysctl.d/99-mihomo-network.conf >/dev/null 2>&1 || true
 
     if [[ -n "${PUBLIC_IPV6}" ]]; then
         log "IPv6 已检测到并保持启用。"
@@ -659,7 +761,7 @@ net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
 EOF
 
-        sysctl --system >/dev/null 2>&1 || true
+        sysctl -p /etc/sysctl.d/99-mihomo-bbr.conf >/dev/null 2>&1 || true
 
         local current
         current="$(
@@ -686,8 +788,10 @@ EOF
 # ============================================================
 
 port_is_available() {
-    ss -lntH 2>/dev/null |
-        awk -v port="${1}" '$4 ~ (":" port "$") { found = 1 } END { exit(found ? 1 : 0) }'
+    local sockets flags="-lntH"
+    [[ "${2:-tcp}" != "udp" ]] || flags="-lnuH"
+    sockets="$(ss "${flags}" 2>/dev/null)" || die "无法读取监听端口，请检查 iproute2。"
+    awk -v port="$1" '$4 ~ (":" port "$") { found = 1 } END { exit(found ? 1 : 0) }' <<<"${sockets}"
 }
 
 select_port() {
@@ -715,13 +819,14 @@ select_aux_port() {
     local variable_name="$1"
     local label="$2"
     local current="${!variable_name}"
+    local proto="${3:-tcp}"
     local candidate
 
     if [[ -n "${current}" ]]; then
         [[ "${current}" =~ ^[0-9]+$ ]] &&
             (( current >= 1024 && current <= 65535 )) ||
             die "${label}端口必须是 1024-65535 之间的整数。"
-        if ! port_is_available "${current}"; then
+        if ! port_is_available "${current}" "${proto}"; then
             die "${label}端口 ${current} 已被占用。"
         fi
         return
@@ -729,7 +834,8 @@ select_aux_port() {
 
     for _ in {1..100}; do
         candidate="$((20000 + ((RANDOM << 1 | RANDOM & 1)) % 40001))"
-        if [[ "${candidate}" != "${PORT}" ]] && port_is_available "${candidate}"; then
+        if [[ "${candidate}" != "${PORT}" && "${candidate}" != "${TUIC_PORT}" &&
+              "${candidate}" != "${SNELL_PORT}" ]] && port_is_available "${candidate}" "${proto}"; then
             printf -v "${variable_name}" '%s' "${candidate}"
             log "随机 ${label}监听端口：${candidate}"
             return
@@ -766,7 +872,6 @@ configure_firewall() {
             ufw allow "${TUIC_PORT}/tcp" >/dev/null || true
             ufw allow "${TUIC_PORT}/udp" >/dev/null || true
             ufw allow "${SNELL_PORT}/tcp" >/dev/null || true
-            ufw allow "${SNELL_PORT}/udp" >/dev/null || true
 
             log "UFW：已放行 VLESS ${PORT}、TUIC ${TUIC_PORT}、Snell ${SNELL_PORT}。"
         fi
@@ -775,7 +880,7 @@ configure_firewall() {
     # firewalld
     if command_exists firewall-cmd; then
 
-        if systemctl is-active --quiet firewalld 2>/dev/null; then
+        if firewall-cmd --state >/dev/null 2>&1; then
 
             firewall-cmd \
                 --permanent \
@@ -784,7 +889,6 @@ configure_firewall() {
             firewall-cmd --permanent --add-port="${TUIC_PORT}/tcp" >/dev/null || true
             firewall-cmd --permanent --add-port="${TUIC_PORT}/udp" >/dev/null || true
             firewall-cmd --permanent --add-port="${SNELL_PORT}/tcp" >/dev/null || true
-            firewall-cmd --permanent --add-port="${SNELL_PORT}/udp" >/dev/null || true
 
             firewall-cmd \
                 --reload >/dev/null || true
@@ -793,7 +897,7 @@ configure_firewall() {
         fi
     fi
 
-    warn "如果 VPS 使用云厂商安全组，请放行 VLESS TCP ${PORT}、TUIC UDP ${TUIC_PORT}、Snell TCP/UDP ${SNELL_PORT}。"
+    warn "如果 VPS 使用云厂商安全组，请放行 VLESS TCP ${PORT}、TUIC UDP ${TUIC_PORT}、Snell TCP ${SNELL_PORT}。"
 }
 
 # ============================================================
@@ -801,7 +905,20 @@ configure_firewall() {
 # ============================================================
 
 generate_uuid() {
-    uuidgen
+    if command_exists uuidgen; then
+        uuidgen
+    elif [[ -r /proc/sys/kernel/random/uuid ]]; then
+        # Linux 内核提供 UUID，Alpine 无需额外安装 uuid-runtime。
+        local uuid
+        read -r uuid < /proc/sys/kernel/random/uuid
+        printf '%s\n' "${uuid}"
+    else
+        local hex variant
+        hex="$(openssl rand -hex 16)"
+        printf -v variant '%x' "$(( (16#${hex:16:1} & 3) | 8 ))"
+        printf '%s-%s-4%s-%s%s-%s\n' "${hex:0:8}" "${hex:8:4}" \
+            "${hex:13:3}" "${variant}" "${hex:17:3}" "${hex:20:12}"
+    fi
 }
 
 # ============================================================
@@ -857,8 +974,8 @@ generate_short_id() {
 
 generate_aux_credentials() {
     [[ -n "${TUIC_UUID}" ]] || TUIC_UUID="$(generate_uuid)"
-    [[ -n "${TUIC_PASSWORD}" ]] || TUIC_PASSWORD="$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 20)"
-    [[ -n "${SNELL_PSK}" ]] || SNELL_PSK="$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | head -c 32)"
+    [[ -n "${TUIC_PASSWORD}" ]] || TUIC_PASSWORD="$(openssl rand -hex 16)"
+    [[ -n "${SNELL_PSK}" ]] || SNELL_PSK="$(openssl rand -hex 16)"
 
     mkdir -p "${SNELL_CONF_DIR}"
 
@@ -896,22 +1013,18 @@ EOF
 }
 
 install_snell() {
-    [[ "${TARGET_ARCH}" == "amd64" ]] ||
-        die "Snell v5 自动安装目前仅支持 amd64。"
-
-    local snell_url="${SNELL_URL:-https://dl.nssurge.com/snell/snell-server-v5.0.1-linux-amd64.zip}"
-
-    log "下载 Snell v5..."
-    curl -fL --retry 3 --connect-timeout 15 --max-time 120 \
-        "${snell_url}" -o "${TMP_DIR}/snell.zip" ||
-        die "Snell v5 下载失败。"
-
+    local snell_url="${SNELL_URL:-https://dl.nssurge.com/snell/snell-server-v${SNELL_VERSION}-linux-${SNELL_ARCH}.zip}"
+    log "下载 Snell ${SNELL_VERSION}（${SNELL_ARCH}）..."
+    curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
+        "${snell_url}" -o "${TMP_DIR}/snell.zip" || die "Snell 下载失败，请检查版本和架构。"
     unzip -p "${TMP_DIR}/snell.zip" snell-server > "${TMP_DIR}/snell-server" ||
-        die "Snell v5 压缩包格式无效。"
-
+        die "Snell 压缩包格式无效。"
     chmod 0755 "${TMP_DIR}/snell-server"
+    if ! "${TMP_DIR}/snell-server" -v >"${TMP_DIR}/snell-check.log" 2>&1; then
+        tail -n 10 "${TMP_DIR}/snell-check.log" >&2
+        die "Snell 无法运行：请检查 CPU 架构、glibc 和 libstdc++ 运行库。"
+    fi
     install -m 0755 "${TMP_DIR}/snell-server" "${SNELL_BIN}"
-    write_snell_config
 }
 
 create_snell_systemd() {
@@ -933,18 +1046,15 @@ WantedBy=multi-user.target
 EOF
 
     systemctl daemon-reload
-    systemctl enable snell >/dev/null
+    service_enable snell
 }
 
 start_snell() {
-    systemctl restart snell
-    sleep 2
-    if ! systemctl is-active --quiet snell; then
-        warn "Snell v5 启动失败。"
-        journalctl -u snell --no-pager -n 80 || true
-        die "Snell v5 服务未能启动。"
+    if [[ "${SNELL_BACKEND}" == "mihomo" ]]; then
+        log "Snell v5 已由 mihomo 托管。"
+    else
+        start_managed_service snell
     fi
-    log "Snell v5 正常运行。"
 }
 
 # ============================================================
@@ -980,6 +1090,8 @@ initialize_user() {
 write_config() {
 
     log "生成 mihomo 配置..."
+    local listen_addr="0.0.0.0"
+    [[ -z "${PUBLIC_IPV6:-}" ]] || listen_addr="::"
 
     cat > "${CONF_FILE}" <<EOF
 mixed-port: 7890
@@ -990,7 +1102,7 @@ ipv6: true
 listeners:
   - name: vless-reality
     type: vless
-    listen: 0.0.0.0
+    listen: "${listen_addr}"
     port: ${PORT}
 
     users:
@@ -1026,7 +1138,7 @@ EOF
 
   - name: tuic
     type: tuic
-    listen: 0.0.0.0
+    listen: "${listen_addr}"
     port: ${TUIC_PORT}
     users:
       ${TUIC_UUID}: ${TUIC_PASSWORD}
@@ -1038,6 +1150,19 @@ EOF
     alpn:
       - h3
 EOF
+
+    if [[ "${SNELL_BACKEND}" == "mihomo" ]]; then
+        cat >> "${CONF_FILE}" <<EOF
+
+  - name: snell
+    type: snell
+    listen: "${listen_addr}"
+    port: ${SNELL_PORT}
+    psk: "${SNELL_PSK}"
+    version: 5
+    udp: true
+EOF
+    fi
 
     chmod 600 "${CONF_FILE}"
     chown mihomo:mihomo "${CONF_FILE}"
@@ -1069,7 +1194,7 @@ validate_config() {
             -f "${CONF_FILE}" \
             -t || true
 
-        exit 1
+        return 1
     fi
 }
 
@@ -1114,7 +1239,7 @@ WantedBy=multi-user.target
 EOF
 
     systemctl daemon-reload
-    systemctl enable mihomo >/dev/null
+    service_enable mihomo
 }
 
 # ============================================================
@@ -1122,26 +1247,53 @@ EOF
 # ============================================================
 
 start_mihomo() {
+    start_managed_service mihomo
+}
 
-    log "启动 mihomo..."
+# Alpine 使用 OpenRC 的进程监管，日志可通过 diagnose 查看。
+create_openrc_service() {
+    local unit="$1" binary="$2" args="$3" user="$4"
+    local service_file="$5"
+    cat > "${service_file}" <<EOF
+#!/sbin/openrc-run
+description="${unit} proxy server"
+supervisor="supervise-daemon"
+command="${binary}"
+command_args="${args}"
+command_user="${user}"
+pidfile="/run/${unit}.pid"
+respawn_delay=3
+respawn_max=5
+respawn_period=60
+output_log="${LOG_DIR}/${unit}.log"
+error_log="${LOG_DIR}/${unit}.log"
 
-    systemctl restart mihomo
+depend() {
+    need net
+    after firewall
+}
 
-    sleep 2
+start_pre() {
+    checkpath --directory --mode 0755 --owner root:root "${LOG_DIR}"
+    checkpath --file --mode 0640 --owner ${user} "${LOG_DIR}/${unit}.log"
+}
+EOF
+    chmod 0755 "${service_file}"
+    service_enable "${unit}"
+}
 
-    if ! systemctl is-active --quiet mihomo; then
-
-        error "mihomo 启动失败。"
-
-        journalctl \
-            -u mihomo \
-            --no-pager \
-            -n 80
-
-        exit 1
+create_services() {
+    if [[ "${INIT_SYSTEM}" == "openrc" ]]; then
+        # 迁移到内置入站后，旧独立 Snell 不应在下次开机时抢占端口。
+        if service_exists snell; then
+            service_disable snell
+        fi
+        create_openrc_service mihomo "${BIN}" "-d ${CONF_DIR} -f ${CONF_FILE}" \
+            mihomo:mihomo "${SERVICE_FILE}"
+    else
+        create_systemd
+        create_snell_systemd
     fi
-
-    log "mihomo 正常运行。"
 }
 
 # ============================================================
@@ -1288,7 +1440,7 @@ EOF
 
         local ipv6_uri
 
-        ipv6_uri="vless://${uuid}@\[${PUBLIC_IPV6}\]:${PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp#mihomo-${username}-IPv6"
+        ipv6_uri="$(make_vless_uri "${uuid}" "${username}-IPv6" "[${PUBLIC_IPV6}]")"
 
         echo "${ipv6_uri}" > "${CLIENT_DIR}/vless-ipv6-uri.txt"
 
@@ -1304,154 +1456,66 @@ EOF
 # ============================================================
 
 save_info() {
-
-    cat > "${SERVER_ENV}" <<EOF
-PORT=${PORT}
-TUIC_PORT=${TUIC_PORT}
-SNELL_PORT=${SNELL_PORT}
-SNI=${SNI}
-DEST=${DEST}
-PUBLIC_IPV4=${PUBLIC_IPV4}
-PUBLIC_IPV6=${PUBLIC_IPV6}
-PRIVATE_KEY=${PRIVATE_KEY}
-PUBLIC_KEY=${PUBLIC_KEY}
-SHORT_ID=${SHORT_ID}
-TUIC_UUID=${TUIC_UUID}
-TUIC_PASSWORD=${TUIC_PASSWORD}
-SNELL_PSK=${SNELL_PSK}
-EOF
-
+    local name
+    local settings=(PORT TUIC_PORT SNELL_PORT SNI DEST PUBLIC_IPV4 PUBLIC_IPV6
+        PRIVATE_KEY PUBLIC_KEY SHORT_ID TUIC_UUID TUIC_PASSWORD SNELL_PSK SNELL_BACKEND MIHOMO_VERSION)
+    # 使用 shell 转义，重载时不会误解释空格或特殊字符。
+    for name in "${settings[@]}"; do
+        printf '%s=%q\n' "${name}" "${!name}"
+    done > "${SERVER_ENV}"
     chmod 600 "${SERVER_ENV}"
-
     chown mihomo:mihomo "${SERVER_ENV}"
 
     cat > "${INFO_FILE}" <<EOF
-============================================================
-mihomo VLESS Reality Server
-安装脚本版本：${SCRIPT_VERSION}
-============================================================
+mihomo 多协议节点 · 脚本 ${SCRIPT_VERSION}
+----------------------------------------------------
+  内核    ${MIHOMO_VERSION}
+  IPv4    ${PUBLIC_IPV4}
+  IPv6    ${PUBLIC_IPV6:-未检测到}
+  SNI     ${SNI}
+  DEST    ${DEST}
+  用户    ${DEFAULT_USERNAME} / ${DEFAULT_UUID}
 
-mihomo:
-${MIHOMO_VERSION}
-
-Server IPv4:
-${PUBLIC_IPV4}
-
-Server IPv6:
-${PUBLIC_IPV6:-N/A}
-
-Port:
-${PORT}
-
-Protocol:
-VLESS
-
-Transport:
-TCP
-
-Security:
-Reality
-
-SNI:
-${SNI}
-
-DEST:
-${DEST}
-
-Reality Public Key:
-${PUBLIC_KEY}
-
-Reality Short ID:
-${SHORT_ID}
-
-Flow:
-xtls-rprx-vision
-
-============================================================
-FIRST USER
-============================================================
-
-Username:
-${DEFAULT_USERNAME}
-
-UUID:
-${DEFAULT_UUID}
-
-VLESS URI:
-
+VLESS Reality · TCP ${PORT}
 $(make_vless_uri "${DEFAULT_UUID}" "${DEFAULT_USERNAME}" "${PUBLIC_IPV4}")
 
-============================================================
-TUIC (UDP ${TUIC_PORT})
-============================================================
-
-UUID:
-${TUIC_UUID}
-
-Password:
-${TUIC_PASSWORD}
-
-SNI:
-${SNI}
-
-TUIC URI:
-
+TUIC · UDP ${TUIC_PORT}
 $(make_tuic_uri "${PUBLIC_IPV4}")
+  使用自签证书，客户端需开启跳过证书验证。
 
-============================================================
-Snell v5 (TCP ${SNELL_PORT})
-============================================================
-
-PSK:
-${SNELL_PSK}
-
-obfs:
-不使用（snell-server v5 已移除混淆，客户端也必须关闭）
-
-Surge:
-
+Snell v5 · TCP ${SNELL_PORT}
 $(make_snell_line "${PUBLIC_IPV4}")
+  不使用 obfs；客户端需支持 Snell v5。
 
-============================================================
-CLIENT FILES
-============================================================
-
-Mihomo / Clash:
-${CLIENT_DIR}/mihomo.yaml
-
-sing-box:
-${CLIENT_DIR}/sing-box.json
-
-V2RayN:
-${CLIENT_DIR}/v2rayn-vless.txt
-
-VLESS URI:
-${CLIENT_DIR}/vless-uri.txt
-
-TUIC:
-${CLIENT_DIR}/tuic.yaml
-${CLIENT_DIR}/tuic-uri.txt
-
-Snell v5 / Surge:
-${CLIENT_DIR}/snell-surge.conf
-
-============================================================
+客户端配置：${CLIENT_DIR}
+  mihomo.yaml / sing-box.json / v2rayn-vless.txt
+  tuic.yaml / tuic-uri.txt / snell-surge.conf
 EOF
-
     if [[ -n "${PUBLIC_IPV6}" ]]; then
-
-        cat >> "${INFO_FILE}" <<EOF
-
-IPv6 VLESS URI:
-
-$(cat "${CLIENT_DIR}/vless-ipv6-uri.txt")
-
-EOF
-
+        printf '\nVLESS IPv6\n%s\n' "$(cat "${CLIENT_DIR}/vless-ipv6-uri.txt")" >> "${INFO_FILE}"
     fi
-
     chmod 600 "${INFO_FILE}"
     chown mihomo:mihomo "${INFO_FILE}"
+}
+
+show_install_summary() {
+    title "安装完成 · ${MIHOMO_VERSION}"
+    printf '  地址    %s\n' "${PUBLIC_IPV4}"
+    printf '  服务    mihomo %s · Snell %s\n' "$(unit_state mihomo)" "$(unit_state snell)"
+    section "VLESS Reality · TCP ${PORT}"
+    make_vless_uri "${DEFAULT_UUID}" "${DEFAULT_USERNAME}" "${PUBLIC_IPV4}"
+    section "TUIC · UDP ${TUIC_PORT} · 自签证书"
+    make_tuic_uri "${PUBLIC_IPV4}"
+    section "Snell v5 · TCP ${SNELL_PORT}"
+    make_snell_line "${PUBLIC_IPV4}"
+    if [[ -n "${PUBLIC_IPV6}" ]]; then
+        section "VLESS Reality · IPv6"
+        make_vless_uri "${DEFAULT_UUID}" "${DEFAULT_USERNAME}-IPv6" "[${PUBLIC_IPV6}]"
+    fi
+    section "配置与管理"
+    printf '  节点信息  %s\n  客户端    %s\n' "${INFO_FILE}" "${CLIENT_DIR}"
+    printf '  管理菜单  bash %s\n' "$0"
+    printf '  查看链接  bash %s info\n  连通诊断  bash %s diagnose\n\n' "$0" "$0"
 }
 
 # ============================================================
@@ -1459,151 +1523,68 @@ EOF
 # ============================================================
 
 install_all() {
-
     require_root
+    title "mihomo 多协议节点安装 · v${SCRIPT_VERSION}"
 
-    echo
-    echo "============================================================"
-    echo "          mihomo VLESS Reality 一键安装器"
-    echo "                 版本 ${SCRIPT_VERSION}"
-    echo "============================================================"
-    echo
-
+    step 1 "检查环境"
     check_os
-    install_dependencies
     detect_arch
+    install_dependencies
+
+    step 2 "下载程序"
     get_mihomo_release
     download_mihomo
+    # 提前检查 Snell 可执行性，避免停掉旧服务后才发现架构 / libc 不兼容。
+    if [[ "${SNELL_BACKEND}" == "standalone" ]]; then
+        install_snell
+    else
+        log "Snell v5 使用 mihomo 原生入站，无需 glibc 兼容层。"
+    fi
 
-    mkdir -p "${CONF_DIR}" "${CLIENT_DIR}"
-
+    step 3 "准备节点"
     create_system_user
-
     detect_ipv4
     detect_ipv6
-
-    # 重装场景：先停止已有服务，释放它们占用的端口，
-    # 否则从 server.env 载入的旧 PORT 会被正在运行的旧实例占用，导致 check_port 失败。
-    log "停止可能正在运行的旧服务（如果存在）..."
-    systemctl stop mihomo 2>/dev/null || true
-    systemctl stop snell 2>/dev/null || true
-    # 兜底：清理不受 systemd 管理的残留进程（否则孤儿进程会继续占用端口）。
+    local unit
+    for unit in mihomo snell; do
+        if service_exists "${unit}"; then
+            service_action stop "${unit}" || die "无法停止旧 ${unit} 服务。"
+        fi
+    done
+    # 清理未由服务管理器托管的旧实例，释放重装所需端口。
     pkill -x mihomo 2>/dev/null || true
     pkill -x snell-server 2>/dev/null || true
     sleep 1
-
     select_port
-    select_aux_port TUIC_PORT "TUIC"
-    select_aux_port SNELL_PORT "Snell"
+    select_aux_port TUIC_PORT "TUIC" udp
+    select_aux_port SNELL_PORT "Snell" tcp
+    [[ "${SNELL_PORT}" != "${PORT}" ]] || die "Snell 与 VLESS 不能使用相同 TCP 端口。"
     check_port
     generate_aux_credentials
-
     generate_reality_keypair
     generate_short_id
-
     initialize_user
 
+    step 4 "写入配置"
     configure_network
     configure_bbr
-
     write_config
     validate_config
+    if [[ "${SNELL_BACKEND}" == "standalone" ]]; then
+        write_snell_config
+    fi
+    generate_client_configs
+    save_info
 
-    create_systemd
-    install_snell
-    create_snell_systemd
-
+    step 5 "注册服务与防火墙"
+    create_services
     configure_firewall
 
-    save_info
-    generate_client_configs
-
+    step 6 "启动并验证"
     start_mihomo
     start_snell
-
-    echo
-    echo "============================================================"
-    echo "                 安装完成"
-    echo "============================================================"
-    echo
-    echo "脚本版本：${SCRIPT_VERSION}"
-    echo "mihomo：${MIHOMO_VERSION}"
-    echo
-    echo "服务器 IPv4：${PUBLIC_IPV4}"
-    echo "服务器 IPv6：${PUBLIC_IPV6:-未检测到}"
-    echo
-    echo "SNI：${SNI}"
-    echo "DEST：${DEST}"
-    echo
-    echo "------------------------------------------------------------"
-    echo "VLESS Reality  (TCP ${PORT})"
-    echo "------------------------------------------------------------"
-    echo
-    make_vless_uri \
-        "${DEFAULT_UUID}" \
-        "${DEFAULT_USERNAME}" \
-        "${PUBLIC_IPV4}"
-    echo
-    echo "------------------------------------------------------------"
-    echo "TUIC  (UDP ${TUIC_PORT})"
-    echo "------------------------------------------------------------"
-    echo
-    make_tuic_uri "${PUBLIC_IPV4}"
-    echo
-    echo "------------------------------------------------------------"
-    echo "Snell v5  (TCP ${SNELL_PORT})"
-    echo "------------------------------------------------------------"
-    echo
-    make_snell_line "${PUBLIC_IPV4}"
-    echo
-    echo "------------------------------------------------------------"
-    echo "客户端配置"
-    echo "------------------------------------------------------------"
-    echo
-    echo "Mihomo / Clash："
-    echo "${CLIENT_DIR}/mihomo.yaml"
-    echo
-    echo "sing-box："
-    echo "${CLIENT_DIR}/sing-box.json"
-    echo
-    echo "V2RayN："
-    echo "${CLIENT_DIR}/v2rayn-vless.txt"
-    echo
-    echo "完整节点信息："
-    echo "${INFO_FILE}"
-    echo
-    echo "------------------------------------------------------------"
-    echo "管理命令"
-    echo "------------------------------------------------------------"
-    echo
-    echo "交互菜单（推荐，不带参数即可）："
-    echo "  $0"
-    echo
-    echo "状态："
-    echo "  $0 status"
-    echo
-    echo "诊断（TUIC/端口/证书/防火墙）："
-    echo "  $0 diagnose"
-    echo
-    echo "重启："
-    echo "  $0 restart"
-    echo
-    echo "添加用户："
-    echo "  $0 add-user alice"
-    echo
-    echo "删除用户："
-    echo "  $0 del-user alice"
-    echo
-    echo "用户列表："
-    echo "  $0 list-user"
-    echo
-    echo "卸载："
-    echo "  $0 uninstall"
-    echo
-    echo "日志："
-    echo "  journalctl -u mihomo -f"
-    echo
-    echo "============================================================"
+    verify_listeners
+    show_install_summary
 }
 
 # ============================================================
@@ -1611,48 +1592,14 @@ install_all() {
 # ============================================================
 
 show_status() {
-
     require_root
-
-    echo
-    echo "============================================================"
-    echo "mihomo status    (脚本版本 ${SCRIPT_VERSION})"
-    echo "============================================================"
-    echo
-
-    if is_installed; then
-
-        systemctl \
-            --no-pager \
-            --full \
-            status mihomo || true
-
-    else
-
-        echo "mihomo 尚未安装。"
-    fi
-
-    echo
-    echo "============================================================"
-    echo "监听端口"
-    echo "============================================================"
-    echo
-
+    title "服务状态 · ${INIT_SYSTEM}"
+    printf '  mihomo  %s\n  Snell   %s\n' "$(unit_state mihomo)" "$(unit_state snell)"
+    section "监听端口"
     check_listen tcp "${PORT}" "VLESS"
     check_listen udp "${TUIC_PORT}" "TUIC"
     check_listen tcp "${SNELL_PORT}" "Snell"
-
-    echo
-
-    if [[ -f "${INFO_FILE}" ]]; then
-
-        echo "============================================================"
-        echo "节点信息"
-        echo "============================================================"
-        echo
-
-        cat "${INFO_FILE}"
-    fi
+    printf '\n  节点链接：bash %s info\n  详细诊断：bash %s diagnose\n\n' "$0" "$0"
 }
 
 # ============================================================
@@ -1674,179 +1621,85 @@ show_nodes() {
 # ============================================================
 
 diagnose() {
-
     require_root
-
-    echo
-    echo "============================================================"
-    echo "连通性诊断"
-    echo "============================================================"
-    echo
-
-    echo "服务状态："
-    printf "  mihomo : %s\n" "$(unit_state mihomo)"
-    printf "  snell  : %s\n" "$(unit_state snell)"
-    echo
-
-    echo "本机监听："
+    title "节点诊断 · ${INIT_SYSTEM}"
+    printf '  mihomo  %s · Snell %s\n' "$(unit_state mihomo)" "$(unit_state snell)"
+    section "监听端口"
     check_listen tcp "${PORT}" "VLESS"
     check_listen udp "${TUIC_PORT}" "TUIC"
     check_listen tcp "${SNELL_PORT}" "Snell"
-    echo
 
-    # --------------------------------------------------------
-    # TUIC 证书。
-    # 之前 TUIC 起不来就是这里：证书生成在 /etc/snell 且属主是 root，
-    # 而 mihomo 以 mihomo 用户运行，读不到私钥，listener 静默失败。
-    # --------------------------------------------------------
-
-    echo "TUIC 证书："
-
-    local cert_path="${TUIC_CERT}"
-    local key_path="${TUIC_KEY}"
-    local from_conf=""
-
+    section "TUIC 证书"
+    local cert_path="${TUIC_CERT}" key_path="${TUIC_KEY}" from_conf=""
     if [[ -r "${CONF_FILE}" ]]; then
-
-        # certificate: 只出现在 tuic listener。
-        # private-key: 在 reality-config 里也有（值是 base64 密钥而不是路径），
-        # 所以只取"值以 / 开头"的那一行。
-        from_conf="$(
-            awk '/^[[:space:]]*certificate:[[:space:]]*\// { print $2; exit }' \
-                "${CONF_FILE}"
-        )"
-
-        if [[ -n "${from_conf}" ]]; then
-            cert_path="${from_conf}"
-        fi
-
-        from_conf="$(
-            awk '/^[[:space:]]*private-key:[[:space:]]*\// { print $2; exit }' \
-                "${CONF_FILE}"
-        )"
-
-        if [[ -n "${from_conf}" ]]; then
-            key_path="${from_conf}"
-        fi
+        from_conf="$(awk '/^[[:space:]]*certificate:[[:space:]]*\// { print $2; exit }' "${CONF_FILE}")"
+        [[ -z "${from_conf}" ]] || cert_path="${from_conf}"
+        from_conf="$(awk '/^[[:space:]]*private-key:[[:space:]]*\// { print $2; exit }' "${CONF_FILE}")"
+        [[ -z "${from_conf}" ]] || key_path="${from_conf}"
     fi
-
-    if [[ -s "${cert_path}" ]]; then
-        echo "  [ OK ] 证书 ${cert_path}"
+    if [[ -s "${cert_path}" && -s "${key_path}" ]]; then
+        log "证书 / 私钥存在；私钥 $(stat -c '%U:%G %a' "${key_path}" 2>/dev/null || echo '权限未知')"
+        if [[ "${key_path}" != "${CONF_DIR}/"* ]]; then
+            error "私钥必须放在 ${CONF_DIR} 内，并同步修改 config.yaml。"
+        fi
+        if id mihomo >/dev/null 2>&1; then
+            if command_exists runuser; then
+                if runuser -u mihomo -- test -r "${key_path}"; then
+                    log "mihomo 用户可读私钥。"
+                else
+                    error "mihomo 用户无法读取私钥，请检查属主和权限。"
+                fi
+            elif command_exists su; then
+                # 通过位置参数传递路径，兼容 Alpine BusyBox su。
+                if su -s /bin/sh -c 'test -r "$1"' mihomo sh "${key_path}"; then
+                    log "mihomo 用户可读私钥。"
+                else
+                    error "mihomo 用户无法读取私钥，请检查属主和权限。"
+                fi
+            fi
+        fi
     else
-        echo "  [FAIL] 证书不存在：${cert_path}"
+        error "证书或私钥缺失：${cert_path} / ${key_path}"
     fi
 
-    if [[ -s "${key_path}" ]]; then
-        printf "  [ OK ] 私钥 %s  (%s)\n" \
-            "${key_path}" \
-            "$(stat -c '%U:%G %a' "${key_path}" 2>/dev/null || echo '权限未知')"
-    else
-        echo "  [FAIL] 私钥不存在：${key_path}"
-    fi
-
-    # mihomo 只允许读取工作目录内的文件（SAFE_PATHS）。
-    if [[ "${key_path}" != "${CONF_DIR}/"* ]]; then
-        echo "  [FAIL] 私钥不在 ${CONF_DIR} 内，mihomo 会拒绝加载该文件"
-        echo "         修复：把证书移入 ${CONF_DIR} 并同步改 ${CONF_FILE}"
-    fi
-
-    # 最关键的一项：服务用户到底能不能读私钥。
-    if command_exists runuser && id mihomo >/dev/null 2>&1; then
-
-        if runuser -u mihomo -- test -r "${key_path}" 2>/dev/null; then
-            echo "  [ OK ] mihomo 用户可读私钥"
-        else
-            echo "  [FAIL] mihomo 用户读不到私钥 → TUIC listener 会静默失败"
-            echo "         修复：chown mihomo:mihomo ${key_path}"
-        fi
-    fi
-
-    echo
-    echo "配置校验："
-
+    section "配置校验"
     if [[ -x "${BIN}" && -r "${CONF_FILE}" ]]; then
-
-        if "${BIN}" -d "${CONF_DIR}" -f "${CONF_FILE}" -t >/dev/null 2>&1; then
-            echo "  [ OK ] mihomo -t 通过"
-        else
-            echo "  [FAIL] mihomo -t 失败："
-            "${BIN}" -d "${CONF_DIR}" -f "${CONF_FILE}" -t 2>&1 |
-                sed 's/^/         /' || true
+        if run_quiet "mihomo 配置校验" "${BIN}" -d "${CONF_DIR}" -f "${CONF_FILE}" -t; then
+            log "mihomo 配置有效。"
         fi
     else
-        echo "  [ -- ] 尚未安装，跳过"
+        warn "尚未安装，跳过配置校验。"
     fi
 
-    echo
-    echo "防火墙："
-
-    local ufw_out=""
-
+    section "防火墙"
+    local rules=""
     if command_exists ufw; then
-        ufw_out="$(ufw status 2>/dev/null || true)"
-    fi
-
-    if [[ "${ufw_out}" == *"Status: active"* ]]; then
-
-        if [[ -n "${TUIC_PORT}" && "${ufw_out}" == *"${TUIC_PORT}/udp"* ]]; then
-            echo "  [ OK ] ufw 已放行 ${TUIC_PORT}/udp"
-        else
-            echo "  [FAIL] ufw 已启用但没放行 ${TUIC_PORT}/udp"
-            echo "         修复：ufw allow ${TUIC_PORT}/udp"
+        rules="$(ufw status 2>/dev/null || true)"
+        if [[ "${rules}" == *"Status: active"* ]]; then
+            if [[ -n "${TUIC_PORT}" && "${rules}" == *"${TUIC_PORT}/udp"* ]]; then
+                log "UFW 已放行 TUIC UDP ${TUIC_PORT}。"
+            else
+                warn "请检查 UFW：ufw allow ${TUIC_PORT:-<端口>}/udp"
+            fi
         fi
-    else
-        echo "  [ -- ] ufw 未启用"
     fi
-
-    local nft_out=""
-
     if command_exists nft; then
-
-        nft_out="$(nft list ruleset 2>/dev/null || true)"
-
-        if [[ -z "${nft_out}" ]]; then
-            echo "  [ OK ] nftables 无规则"
-        elif [[ "${nft_out}" == *"drop"* || "${nft_out}" == *"reject"* ]]; then
-            echo "  [ !! ] nftables 存在 drop/reject 规则，需确认是否拦了 UDP ${TUIC_PORT}"
-            echo "         查看：nft list ruleset"
+        rules="$(nft list ruleset 2>/dev/null || true)"
+        if [[ "${rules}" == *drop* || "${rules}" == *reject* ]]; then
+            warn "nftables 存在拦截规则，请用 nft list ruleset 确认端口放行。"
         else
-            echo "  [ OK ] nftables 无 drop/reject 规则"
+            log "未发现 nftables drop/reject 规则。"
         fi
     fi
+    printf '  云安全组：TCP %s、UDP %s、TCP %s\n' \
+        "${PORT:-未配置}" "${TUIC_PORT:-未配置}" "${SNELL_PORT:-未配置}"
 
-    echo
-    echo "最近的 mihomo 异常日志："
-
+    section "最近异常日志"
     local logs=""
-
-    logs="$(
-        journalctl -u mihomo --no-pager -n 200 2>/dev/null |
-            grep -iE "error|warn|fail|tuic" |
-            tail -n 15 || true
-    )"
-
-    if [[ -n "${logs}" ]]; then
-        echo "${logs}" | sed 's/^/  /'
-    else
-        echo "  （无）"
-    fi
-
-    echo
-    echo "------------------------------------------------------------"
-    echo "如果上面本机监听全是 [ OK ] 但客户端还是连不上，"
-    echo "问题就在服务器之外，按顺序排查："
-    echo
-    echo "  1. 云厂商安全组单独放行 UDP ${TUIC_PORT:-<TUIC端口>}"
-    echo "     （VLESS 走 TCP，VLESS 通不代表 UDP 通）"
-    echo
-    echo "  2. 抓包确认客户端的包有没有到达服务器："
-    echo "       tcpdump -ni any udp port ${TUIC_PORT:-<TUIC端口>}"
-    echo "     没有任何包 = 被拦在服务器之外"
-    echo
-    echo "  3. TUIC 用的是自签证书，客户端必须开启跳过证书校验"
-    echo "     （Clash 系 skip-cert-verify、sing-box insecure）"
-    echo "------------------------------------------------------------"
-    echo
+    logs="$(service_logs mihomo 100 2>/dev/null | grep -iE 'error|warn|fail|tuic' | tail -n 10 || true)"
+    printf '%s\n' "${logs:-  无异常记录；此结果不能单独证明连接正常。}"
+    printf '\n  TUIC 使用自签证书，客户端需开启跳过证书验证。\n'
+    printf '  仍无法连接时抓包：tcpdump -ni any udp port %s\n\n' "${TUIC_PORT:-<端口>}"
 }
 
 # ============================================================
@@ -1854,20 +1707,11 @@ diagnose() {
 # ============================================================
 
 restart_service() {
-
     require_root
-
-    systemctl restart mihomo
-    systemctl restart snell
-
-    sleep 2
-
-    if systemctl is-active --quiet mihomo && systemctl is-active --quiet snell; then
-        echo "mihomo 与 Snell 重启成功。"
-    else
-        echo "mihomo 或 Snell 重启失败。"
-        journalctl -u mihomo -u snell --no-pager -n 80
-        exit 1
+    is_installed || die "请先安装节点。"
+    start_mihomo
+    if service_exists snell; then
+        start_snell
     fi
 }
 
@@ -1902,18 +1746,15 @@ add_user() {
     write_config
     validate_config
 
-    systemctl restart mihomo
+    service_action restart mihomo
 
     sleep 2
 
-    if ! systemctl is-active --quiet mihomo; then
+    if ! service_is_active mihomo; then
 
         warn "添加用户后 mihomo 启动失败。"
 
-        journalctl \
-            -u mihomo \
-            --no-pager \
-            -n 80
+        service_logs mihomo
 
         exit 1
     fi
@@ -1974,11 +1815,7 @@ EOF
 
     chown -R mihomo:mihomo "${CLIENT_DIR}"
 
-    echo
-    echo "============================================================"
-    echo "用户添加成功"
-    echo "============================================================"
-    echo
+    title "用户添加成功"
     echo "用户名：${username}"
     echo "UUID：${uuid}"
     echo
@@ -2018,11 +1855,6 @@ delete_user() {
         "${USERS_FILE}.bak" \
         > "${USERS_FILE}"
 
-    rm -f \
-        "${CLIENT_DIR}/${username}.yaml" \
-        "${CLIENT_DIR}/${username}-sing-box.json" \
-        "${CLIENT_DIR}/${username}-v2rayn.txt"
-
     write_config
 
     if ! validate_config; then
@@ -2034,24 +1866,20 @@ delete_user() {
         die "删除用户失败，已恢复原配置。"
     fi
 
-    systemctl restart mihomo
-
-    sleep 2
-
-    if ! systemctl is-active --quiet mihomo; then
-
+    if ! ( service_action restart mihomo && sleep 2 && service_is_active mihomo ); then
         cp "${USERS_FILE}.bak" "${USERS_FILE}"
-
         write_config
-
-        systemctl restart mihomo
-
-        die "删除用户后 mihomo 启动失败，已恢复。"
+        service_action restart mihomo || true
+        die "删除用户后 mihomo 启动失败，已恢复原配置。"
     fi
 
     rm -f "${USERS_FILE}.bak"
+    rm -f \
+        "${CLIENT_DIR}/${username}.yaml" \
+        "${CLIENT_DIR}/${username}-sing-box.json" \
+        "${CLIENT_DIR}/${username}-v2rayn.txt"
 
-    echo "用户 ${username} 已删除。"
+    log "用户 ${username} 已删除。"
 }
 
 # ============================================================
@@ -2062,11 +1890,7 @@ list_users() {
 
     require_root
 
-    echo
-    echo "============================================================"
-    echo "mihomo users"
-    echo "============================================================"
-    echo
+    title "用户列表"
 
     if [[ ! -s "${USERS_FILE}" ]]; then
         echo "没有用户。"
@@ -2097,16 +1921,13 @@ uninstall_all() {
 
     require_root
 
-    echo
-    echo "============================================================"
-    echo "卸载 mihomo"
-    echo "============================================================"
-    echo
+    title "卸载 mihomo / Snell"
     echo "将删除："
     echo
     echo "  ${BIN}"
     echo "  ${CONF_DIR}"
     echo "  ${SERVICE_FILE}"
+    echo "  ${SNELL_BIN} / ${SNELL_CONF_DIR} / ${SNELL_SERVICE_FILE}"
     echo
     echo "并删除本脚本创建的 BBR / 网络 sysctl 文件。"
     echo
@@ -2121,24 +1942,28 @@ uninstall_all() {
     [[ "${answer}" == "YES" ]] ||
         die "已取消。"
 
-    systemctl disable --now mihomo 2>/dev/null || true
-    systemctl disable --now snell 2>/dev/null || true
+    service_disable mihomo
+    service_disable snell
 
     rm -f "${SERVICE_FILE}" "${SNELL_SERVICE_FILE}"
     rm -f "${BIN}" "${SNELL_BIN}"
 
-    systemctl daemon-reload
+    if [[ "${INIT_SYSTEM}" == "systemd" ]]; then
+        systemctl daemon-reload
+    fi
 
     rm -rf "${CONF_DIR}"
     rm -rf "${SNELL_CONF_DIR}"
+    rm -f "${LOG_DIR}/mihomo.log" "${LOG_DIR}/snell.log"
+    rmdir "${LOG_DIR}" 2>/dev/null || true
 
     rm -f /etc/sysctl.d/99-mihomo-bbr.conf
     rm -f /etc/sysctl.d/99-mihomo-network.conf
 
-    sysctl --system >/dev/null 2>&1 || true
-
+    # 删除持久化文件不会撤销当前内核参数，由系统在下次启动时重新加载。
     echo
     echo "mihomo 已卸载。"
+    echo "网络参数配置已删除，当前内核参数需重启后按系统配置重新加载。"
     echo
     echo "注意：没有自动删除防火墙规则。"
 }
@@ -2153,56 +1978,38 @@ uninstall_all() {
 # 子 shell 不会继承 EXIT trap，所以 TMP_DIR 也不会被提前清理。
 run_action() {
     local rc=0
-
-    ( "$@" ) || rc=$?
-
+    # 不把子 shell 放进 || 条件，否则 Bash 会在整个动作中忽略 errexit。
+    set +e
+    ( set -e; "$@" )
+    rc=$?
+    set -e
     if [[ "${rc}" -ne 0 ]]; then
-        echo
-        warn "操作未成功完成（退出码 ${rc}）。"
+        warn "操作未完成（退出码 ${rc}），请查看以上错误。"
     fi
-
     return 0
 }
 
 menu_header() {
-
-    local mihomo_state
-    local snell_state
-
-    mihomo_state="$(unit_state mihomo)"
-    snell_state="$(unit_state snell)"
-
-    echo
-    echo "============================================================"
-    echo "        mihomo 多协议节点管理器      版本 ${SCRIPT_VERSION}"
-    echo "============================================================"
-    echo
-    printf "  服务    mihomo %s    snell %s\n" \
-        "${mihomo_state}" \
-        "${snell_state}"
-
+    title "mihomo 节点管理 · v${SCRIPT_VERSION}"
+    printf '  服务    mihomo %s · Snell %s\n' "$(unit_state mihomo)" "$(unit_state snell)"
     if is_installed; then
-        printf "  节点    VLESS tcp/%s   TUIC udp/%s   Snell tcp/%s\n" \
-            "${PORT:-未知}" \
-            "${TUIC_PORT:-未知}" \
-            "${SNELL_PORT:-未知}"
-        printf "  地址    %s\n" "${PUBLIC_IPV4:-未知}"
+        printf '  地址    %s\n' "${PUBLIC_IPV4:-未知}"
+        printf '  端口    VLESS %s/TCP · TUIC %s/UDP · Snell %s\n' \
+            "${PORT:-未知}" "${TUIC_PORT:-未知}" "${SNELL_PORT:-未知}"
     else
-        echo "  节点    尚未安装"
+        printf '  节点    尚未安装\n'
     fi
-
-    echo
-    echo "------------------------------------------------------------"
-    echo "  1) 安装 / 重装节点"
-    echo "  2) 查看节点信息（订阅链接）"
-    echo "  3) 服务状态与监听端口"
-    echo "  4) 连通性诊断"
-    echo "  5) 重启服务"
-    echo "  6) 用户管理"
-    echo "  7) 卸载"
-    echo "  0) 退出"
-    echo "------------------------------------------------------------"
-    echo
+    printf '\n'
+    printf '%s\n' \
+        '  1) 安装 / 重装' \
+        '  2) 节点链接 / 客户端配置' \
+        '  3) 服务状态' \
+        '  4) 连通性诊断' \
+        '  5) 重启服务' \
+        '  6) 用户管理' \
+        '  7) 卸载' \
+        '  0) 退出'
+    printf '\n'
 }
 
 user_menu() {
@@ -2212,10 +2019,7 @@ user_menu() {
 
     while true; do
 
-        echo
-        echo "------------------------------------------------------------"
-        echo "  用户管理"
-        echo "------------------------------------------------------------"
+        title "用户管理"
         echo "  1) 用户列表"
         echo "  2) 添加用户"
         echo "  3) 删除用户"
@@ -2345,7 +2149,11 @@ main_menu() {
 
 usage() {
     echo
-    echo "用法：不带参数运行进入交互菜单，或使用子命令："
+    title "mihomo 多协议节点 · v${SCRIPT_VERSION}"
+    echo "支持 Debian / Ubuntu（systemd）、Alpine（OpenRC）"
+    echo "架构 x86_64 / ARM64 / ARMv7；Alpine 先 apk add --no-cache bash curl"
+    echo
+    echo "用法：不带参数进入菜单，或使用子命令："
     echo
     echo "  $0                     # 交互菜单"
     echo "  $0 menu"
@@ -2376,6 +2184,11 @@ main() {
         command="${1:-}"
     fi
 
+    init_ui
+    case "${command}" in
+        -h|--help|help) usage; return ;;
+    esac
+    detect_platform
     refresh_settings
 
     # 无参数：能交互就进菜单。
@@ -2444,4 +2257,6 @@ main() {
     esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
