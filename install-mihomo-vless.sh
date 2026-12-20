@@ -102,10 +102,153 @@ refresh_settings() {
     fi
 }
 
-TMP_DIR="$(mktemp -d /tmp/mihomo-install.XXXXXX)"
+TMP_DIR=""
+ACTIVE_WORK_DIR=""
+
+dir_free_kb() {
+    local target_dir="$1"
+    df -Pk "${target_dir}" 2>/dev/null | awk 'NR == 2 { print $4 }'
+}
+
+report_dir_space() {
+    local target_dir="$1"
+    df -Pk "${target_dir}" 2>/dev/null |
+        awk -v dir="${target_dir}" 'NR == 2 { printf "      目录：%s 可用 %d MB（已用 %s）\n", dir, int($4 / 1024), $5 }' >&2 || true
+    df -Pi "${target_dir}" 2>/dev/null |
+        awk -v dir="${target_dir}" 'NR == 2 { printf "      inode：%s 可用 %s（已用 %s）\n", dir, $4, $5 }' >&2 || true
+}
+
+dir_is_executable() {
+    local target_dir="$1"
+    local probe=""
+    probe="$(mktemp "${target_dir}/mihomo-exec.XXXXXX" 2>/dev/null)" || return 1
+    if printf '#!/bin/sh\nexit 0\n' >"${probe}" 2>/dev/null &&
+        chmod 0700 "${probe}" 2>/dev/null &&
+        "${probe}" >/dev/null 2>&1; then
+        rm -f "${probe}"
+        return 0
+    fi
+    rm -f "${probe}"
+    return 1
+}
+
+create_work_dir() {
+    local min_kb="${1:-16384}"
+    local require_exec="${2:-0}"
+    local -a candidates=()
+    local -a checked=()
+    local candidate="" resolved="" free_kb="" chosen="" created="" seen=""
+
+    if [[ -n "${TMPDIR:-}" ]]; then
+        candidates+=("${TMPDIR}")
+    fi
+    candidates+=("/var/tmp" "/tmp")
+    if [[ -n "${HOME:-}" ]]; then
+        candidates+=("${HOME}")
+    fi
+    if [[ "${require_exec}" == "1" ]]; then
+        candidates+=("$(dirname "${BIN}")")
+    fi
+
+    for candidate in "${candidates[@]}"; do
+        [[ -d "${candidate}" && -w "${candidate}" ]] || continue
+        resolved="$(cd "${candidate}" 2>/dev/null && pwd -P)" || continue
+        seen=0
+        local existing=""
+        for existing in "${checked[@]:-}"; do
+            if [[ "${existing}" == "${resolved}" ]]; then
+                seen=1
+                break
+            fi
+        done
+        [[ "${seen}" -eq 0 ]] || continue
+        checked+=("${resolved}")
+
+        free_kb="$(dir_free_kb "${resolved}" || true)"
+        if ! [[ "${free_kb}" =~ ^[0-9]+$ ]] || (( 10#${free_kb} < 10#${min_kb} )); then
+            if [[ -n "${TMPDIR:-}" && "${candidate}" == "${TMPDIR}" ]]; then
+                warn "指定的 TMPDIR=${TMPDIR} 可用空间不足，改为自动选择其他目录。"
+            fi
+            continue
+        fi
+        if [[ "${require_exec}" == "1" ]] && ! dir_is_executable "${resolved}"; then
+            if [[ -n "${TMPDIR:-}" && "${candidate}" == "${TMPDIR}" ]]; then
+                warn "指定的 TMPDIR=${TMPDIR} 不支持执行文件，改为自动选择其他目录。"
+            fi
+            continue
+        fi
+        chosen="${resolved}"
+        break
+    done
+
+    if [[ -z "${chosen}" ]]; then
+        local exec_note=""
+        if [[ "${require_exec}" == "1" ]]; then
+            exec_note="且支持执行"
+        fi
+        error "找不到可用的临时目录（需要至少 $((min_kb / 1024)) MB 可用空间${exec_note}）。"
+        for resolved in "${checked[@]:-}"; do
+            [[ -n "${resolved}" ]] || continue
+            report_dir_space "${resolved}"
+        done
+        die "请清理磁盘空间或调整挂载设置，也可通过 TMPDIR=/path/to/dir 指定可用目录。"
+    fi
+
+    created="$(mktemp -d "${chosen%/}/mihomo-install.XXXXXX")" ||
+        die "无法在 ${chosen} 创建临时目录。"
+    printf '%s\n' "${created}"
+}
+
+ensure_tmp_dir() {
+    if [[ -n "${TMP_DIR:-}" && -d "${TMP_DIR}" && -w "${TMP_DIR}" ]]; then
+        return 0
+    fi
+    TMP_DIR="$(create_work_dir 1024 0)"
+}
+
+clear_work_dir() {
+    if [[ -n "${ACTIVE_WORK_DIR:-}" ]]; then
+        rm -rf "${ACTIVE_WORK_DIR}" 2>/dev/null || true
+        ACTIVE_WORK_DIR=""
+    fi
+}
+
+curl_download() {
+    local url="$1"
+    local dest="$2"
+    local max_time="${3:-120}"
+    local label="${4:-文件}"
+    local rc=0
+    local dest_dir=""
+
+    dest_dir="$(dirname "${dest}")"
+    curl -fsSL \
+        --retry 3 \
+        --connect-timeout 15 \
+        --max-time "${max_time}" \
+        "${url}" \
+        -o "${dest}" || rc=$?
+
+    if [[ "${rc}" -ne 0 ]]; then
+        rm -f "${dest}" 2>/dev/null || true
+        if [[ "${rc}" -eq 23 ]]; then
+            error "${label}写入临时文件失败（curl 退出码 23）：${dest}"
+            error "通常是临时目录空间不足、inode 用尽或挂载限制，当前状态："
+            report_dir_space "${dest_dir}"
+            warn "可通过 TMPDIR=/有足够空间的目录 重新运行脚本。"
+        else
+            error "${label}下载失败（curl 退出码 ${rc}）：${url}"
+        fi
+        return "${rc}"
+    fi
+}
 
 cleanup() {
-    rm -rf "${TMP_DIR}" 2>/dev/null || true
+    clear_work_dir
+    if [[ -n "${TMP_DIR:-}" ]]; then
+        rm -rf "${TMP_DIR}" 2>/dev/null || true
+        TMP_DIR=""
+    fi
 }
 
 trap cleanup EXIT
@@ -154,6 +297,7 @@ run_quiet() {
     local label="$1"
     shift
     local output
+    ensure_tmp_dir
     output="$(mktemp "${TMP_DIR}/command.XXXXXX")"
     if "$@" >"${output}" 2>&1; then
         rm -f "${output}"
@@ -441,6 +585,9 @@ install_dependencies() {
         sed
         grep
     )
+    if [[ "${SNELL_BACKEND}" == "standalone" ]]; then
+        required_commands+=(unzip)
+    fi
 
     local cmd
 
@@ -561,32 +708,38 @@ download_mihomo() {
     [[ -n "${download_url}" ]] ||
         die "无法获取下载地址。"
 
-    curl -fsSL \
-        --retry 3 \
-        --connect-timeout 15 \
-        --max-time 180 \
-        "${download_url}" \
-        -o "${TMP_DIR}/mihomo.gz" ||
+    clear_work_dir
+    ACTIVE_WORK_DIR="$(create_work_dir 102400 1)"
+    local gz_file="${ACTIVE_WORK_DIR}/mihomo.gz"
+    local bin_file="${ACTIVE_WORK_DIR}/mihomo"
+
+    if ! curl_download "${download_url}" "${gz_file}" 180 "mihomo"; then
+        clear_work_dir
         die "下载 mihomo 失败。"
+    fi
 
-    gzip -dc \
-        "${TMP_DIR}/mihomo.gz" \
-        > "${TMP_DIR}/mihomo" ||
+    if ! gzip -dc "${gz_file}" > "${bin_file}"; then
+        error "解压 mihomo 失败，临时目录空间状态："
+        report_dir_space "${ACTIVE_WORK_DIR}"
+        clear_work_dir
         die "解压 mihomo 失败。"
+    fi
 
-    chmod +x "${TMP_DIR}/mihomo"
+    rm -f "${gz_file}"
+    chmod +x "${bin_file}"
 
-    # 基础运行测试
-    "${TMP_DIR}/mihomo" -v >/dev/null 2>&1 ||
+    if ! "${bin_file}" -v >/dev/null 2>&1; then
+        clear_work_dir
         die "下载的 mihomo 无法运行。"
+    fi
 
-    install -m 0755 \
-        "${TMP_DIR}/mihomo" \
-        "${BIN}"
+    if ! install -m 0755 "${bin_file}" "${BIN}"; then
+        clear_work_dir
+        die "安装 mihomo 失败。"
+    fi
 
+    clear_work_dir
     log "mihomo 安装完成。"
-
-    "${BIN}" -v >"${TMP_DIR}/mihomo-version" 2>&1 || true
 }
 
 # ============================================================
@@ -1013,18 +1166,53 @@ EOF
 }
 
 install_snell() {
+    if [[ -z "${SNELL_URL:-}" && -x "${SNELL_BIN}" ]]; then
+        local installed_snell_ver=""
+        installed_snell_ver="$("${SNELL_BIN}" -v 2>&1 || true)"
+        if printf '%s\n' "${installed_snell_ver}" | grep -Eq "snell-server v${SNELL_VERSION//./\\.}([^0-9]|$)"; then
+            log "检测到已安装 Snell ${SNELL_VERSION}，跳过下载。"
+            return 0
+        fi
+    fi
+
+    command_exists unzip || die "缺少必要命令：unzip"
+
     local snell_url="${SNELL_URL:-https://dl.nssurge.com/snell/snell-server-v${SNELL_VERSION}-linux-${SNELL_ARCH}.zip}"
     log "下载 Snell ${SNELL_VERSION}（${SNELL_ARCH}）..."
-    curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
-        "${snell_url}" -o "${TMP_DIR}/snell.zip" || die "Snell 下载失败，请检查版本和架构。"
-    unzip -p "${TMP_DIR}/snell.zip" snell-server > "${TMP_DIR}/snell-server" ||
-        die "Snell 压缩包格式无效。"
-    chmod 0755 "${TMP_DIR}/snell-server"
-    if ! "${TMP_DIR}/snell-server" -v >"${TMP_DIR}/snell-check.log" 2>&1; then
-        tail -n 10 "${TMP_DIR}/snell-check.log" >&2
+
+    clear_work_dir
+    ACTIVE_WORK_DIR="$(create_work_dir 16384 1)"
+    local zip_file="${ACTIVE_WORK_DIR}/snell.zip"
+    local snell_bin="${ACTIVE_WORK_DIR}/snell-server"
+    local check_log="${ACTIVE_WORK_DIR}/snell-check.log"
+
+    if ! curl_download "${snell_url}" "${zip_file}" 120 "Snell"; then
+        clear_work_dir
+        die "Snell 下载失败。"
+    fi
+
+    if ! unzip -p "${zip_file}" snell-server > "${snell_bin}"; then
+        error "解压 Snell 失败，临时目录空间状态："
+        report_dir_space "${ACTIVE_WORK_DIR}"
+        clear_work_dir
+        die "Snell 压缩包格式无效或临时目录空间不足。"
+    fi
+
+    rm -f "${zip_file}"
+    chmod 0755 "${snell_bin}"
+
+    if ! "${snell_bin}" -v >"${check_log}" 2>&1; then
+        tail -n 10 "${check_log}" >&2 || true
+        clear_work_dir
         die "Snell 无法运行：请检查 CPU 架构、glibc 和 libstdc++ 运行库。"
     fi
-    install -m 0755 "${TMP_DIR}/snell-server" "${SNELL_BIN}"
+
+    if ! install -m 0755 "${snell_bin}" "${SNELL_BIN}"; then
+        clear_work_dir
+        die "安装 Snell 失败。"
+    fi
+
+    clear_work_dir
 }
 
 create_snell_systemd() {
@@ -1980,7 +2168,13 @@ run_action() {
     local rc=0
     # 不把子 shell 放进 || 条件，否则 Bash 会在整个动作中忽略 errexit。
     set +e
-    ( set -e; "$@" )
+    (
+        set -e
+        TMP_DIR=""
+        ACTIVE_WORK_DIR=""
+        trap cleanup EXIT
+        "$@"
+    )
     rc=$?
     set -e
     if [[ "${rc}" -ne 0 ]]; then
